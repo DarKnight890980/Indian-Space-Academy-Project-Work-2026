@@ -1,0 +1,152 @@
+// ==========================================
+// Phase 1: Define the Urban Area of Interest
+// ==========================================
+
+// 1. Load the built-in global district boundaries
+var districts = ee.FeatureCollection("FAO/GAUL/2015/level2");
+
+// 2. Filter for a specific urban district (Hyderabad)
+var aoi = districts.filter(ee.Filter.eq('ADM2_NAME', 'Hyderabad'));
+
+// 3. Center the map on our city and add it to the screen
+Map.centerObject(aoi, 11); // Zoom level 11 is good for cities
+Map.addLayer(aoi, {}, 'Study Area: Hyderabad');
+
+
+
+
+// ==========================================
+// Phase 2: Load Landsat 8 & Calculate Temperature
+// ==========================================
+
+// 1. Load cloud-free Landsat 8 imagery for 2023
+var image = ee.ImageCollection("LANDSAT/LC08/C02/T1_L2")
+  .filterBounds(aoi)
+  .filterDate('2023-01-01', '2023-12-31')
+  .filter(ee.Filter.lt('CLOUD_COVER', 10)) // Only use clear images
+  .median() // Get the median value to remove any remaining clouds/shadows
+  .clip(aoi); // Cut it perfectly to Hyderabad's border
+
+// 2. Convert the Thermal Band (Band 10) to Celsius
+// NASA provides this specific formula to convert their stored numbers into temperature
+var lst = image.select('ST_B10')
+  .multiply(0.00341802)
+  .add(149.0)     // This gives us Kelvin
+  .subtract(273.15) // Convert Kelvin to Celsius
+  .rename('LST');
+
+// 3. Visualize the Land Surface Temperature (LST)
+// Blue/Green = Cooler, Yellow/Orange = Warm, Red = Hot
+var lstVis = {min: 25, max: 45, palette: ['blue', 'green', 'yellow', 'orange', 'red']};
+Map.addLayer(lst, lstVis, 'Land Surface Temp (LST) °C');
+
+// ==========================================
+// Phase 3: Built-Up Density Analysis (NDBI)
+// ==========================================
+
+// To correlate heat with city structures, we calculate the 
+// Normalized Difference Built-up Index (NDBI). Concrete reflects SWIR highly.
+var ndbi = image.normalizedDifference(['SR_B6', 'SR_B5']).rename('NDBI');
+
+// Visualize Built-up areas (Brown = Concrete/Urban, Green/White = Nature)
+var ndbiVis = {min: -0.2, max: 0.1, palette: ['lightgreen', 'white', 'brown']};
+Map.addLayer(ndbi, ndbiVis, 'Built-up Density (NDBI)', false); // Hidden by default
+
+
+// ==========================================
+// Phase 4: Identify UHI Hotspots & Calculate Stats
+// ==========================================
+
+// 1. Define what an "Urban Heat Island" is for this city
+// Let's isolate all areas where the surface temperature is strictly greater than 38°C
+var uhi = lst.gt(38).rename('UHI'); 
+
+// Add just the pure hotspots to the map in stark dark red
+Map.addLayer(uhi.updateMask(uhi), {palette: ['darkred']}, 'UHI Hotspots (>38°C)');
+
+// 2. Calculate the Area of these Extreme Heat Zones
+var pixelAreaSqKm = ee.Image.pixelArea().divide(1000000); // 1 pixel in Sq Km
+
+// Calculate the total area of the hotspots
+var uhiArea = pixelAreaSqKm.updateMask(uhi).reduceRegion({
+  reducer: ee.Reducer.sum(),
+  geometry: aoi,
+  scale: 30, // Landsat resolution is 30 meters
+  maxPixels: 1e13
+});
+
+print('Total Area of Urban Heat Islands (>38°C) in Sq Km:', uhiArea);
+
+// ==========================================
+// Phase 5: Legend & Export
+// ==========================================
+
+// 1. Create a Legend for the map screenshot
+var legend = ui.Panel({style: {position: 'bottom-left', padding: '8px 15px'}});
+var legendTitle = ui.Label('LST & Urban Heat', {fontWeight: 'bold', fontSize: '16px', margin: '0 0 4px 0'});
+legend.add(legendTitle);
+
+var makeRow = function(color, name) {
+  return ui.Panel({
+    widgets: [ui.Label({style: {backgroundColor: color, padding: '8px', margin: '0 0 4px 0'}}), 
+              ui.Label(name, {margin: '0 0 4px 6px'})],
+    layout: ui.Panel.Layout.Flow('horizontal')
+  });
+};
+
+legend.add(makeRow('darkred', 'UHI Hotspot (>38°C)'));
+legend.add(makeRow('red', 'High Temp (~35-38°C)'));
+legend.add(makeRow('yellow', 'Moderate Temp (~30-35°C)'));
+legend.add(makeRow('green', 'Low Temp (<30°C)'));
+Map.add(legend);
+
+
+
+
+// ==========================================
+// Phase 6: Statistical Correlation (LST vs Built-up)
+// ==========================================
+
+// 1. Combine the Temperature and Built-up layers into one dataset
+var combined = lst.addBands(ndbi);
+
+// 2. Take a random sample of 1,000 pixels across the city to plot
+var sample = combined.sample({
+  region: aoi,
+  scale: 300, // Scaled to avoid memory limits
+  numPixels: 1000,
+  geometries: false
+});
+
+// 3. Create a Scatter Plot comparing NDBI (Concrete) to LST (Heat)
+var scatterChart = ui.Chart.feature.byFeature(sample, 'NDBI', ['LST'])
+  .setChartType('ScatterChart')
+  .setOptions({
+    title: 'Correlation: Built-up Density (NDBI) vs. Surface Temperature (LST)',
+    hAxis: {title: 'Built-up Density (NDBI - Concrete/Urban)'},
+    vAxis: {title: 'Land Surface Temperature (°C)'},
+    pointSize: 3,
+    colors: ['red'],
+    // Add a trendline to prove the relationship!
+    trendlines: { 0: {color: 'black', lineWidth: 2, opacity: 0.8} } 
+  });
+
+// Print the chart to the Console
+print('Spatial Correlation Analysis:', scatterChart);
+
+
+
+
+// ==========================================
+// Phase 7: Final Cartographic Overlay Map
+// ==========================================
+
+// Create a stark visual showing ONLY the extreme heat overlaid on the concrete.
+// 1. Make the concrete/built-up areas grey
+var urbanFootprint = ndbi.gt(0).rename('Urban_Footprint');
+Map.addLayer(urbanFootprint.updateMask(urbanFootprint), {palette: ['grey']}, 'Urban Built-up Footprint', false);
+
+// 2. Overlay the Extreme Heat (UHI > 38C) in bright red on top of the grey concrete
+Map.addLayer(uhi.updateMask(uhi), {palette: ['red']}, 'UHI Overlay on Built-up', false);
+
+print('✅ Final Overlay Generated. Turn on the "Urban Built-up Footprint" and "UHI Overlay on Built-up" layers to see the relationship map!');

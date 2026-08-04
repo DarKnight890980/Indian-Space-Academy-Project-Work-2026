@@ -1,0 +1,284 @@
+// 1. Load the built-in global district boundaries
+var districts = ee.FeatureCollection("FAO/GAUL/2015/level2");
+
+// 2. Filter for a specific drought-prone district (e.g., Jaisalmer in Rajasthan)
+var aoi = districts.filter(ee.Filter.eq('ADM2_NAME', 'Jaisalmer'));
+
+// 3. Center the map on our district and add it to the screen
+Map.centerObject(aoi, 8); // The '8' is the zoom level
+Map.addLayer(aoi, {}, 'Study Area: Jaisalmer');
+
+
+
+// 4. Load the MODIS NDVI Image Collection (2015 to 2023)
+var ndviCollection = ee.ImageCollection("MODIS/006/MOD13Q1") 
+                        .filterBounds(aoi) 
+                        .filterDate('2015-01-01', '2023-12-31') 
+                        .select('NDVI'); 
+
+// 5. Compute the historical Minimum and Maximum NDVI for each pixel
+var ndvi_min = ndviCollection.min(); 
+var ndvi_max = ndviCollection.max(); 
+
+// 6. Scale MODIS data (MODIS NDVI is stored multiplied by 10,000 to save space)
+// We divide by 10,000 to bring the values to the standard -1 to +1 NDVI range
+var ndvi_min_scaled = ndvi_min.divide(10000);
+var ndvi_max_scaled = ndvi_max.divide(10000);
+
+// 7. Print the metadata to the Console on the right to verify it works
+print("Historical NDVI Max Image:", ndvi_max_scaled);
+
+// 8. Display the historical maximum vegetation layer on the map
+var ndviVis = {min: 0, max: 1, palette: ['blue', 'yellow', 'green']};
+Map.addLayer(ndvi_max_scaled.clip(aoi), ndviVis, 'Historical Max NDVI');
+
+
+
+
+// 9. Filter the collection for your specific target year (2023) and calculate the mean
+var ndvi_current = ee.ImageCollection("MODIS/006/MOD13Q1")
+                      .filterBounds(aoi)
+                      .filterDate('2023-01-01', '2023-12-31')
+                      .select('NDVI')
+                      .mean();
+
+// 10. Scale the current year's NDVI (divide by 10,000) just like we did for the baseline
+var ndvi_current_scaled = ndvi_current.divide(10000);
+
+// 11. The core math: Calculate VCI using Raster Math
+// Formula: (NDVI_current - NDVI_min) / (NDVI_max - NDVI_min)
+var vci = ndvi_current_scaled.subtract(ndvi_min_scaled)
+                             .divide(ndvi_max_scaled.subtract(ndvi_min_scaled))
+                             .rename('VCI');
+
+// 12. Set up the visual colors (Red = Severe Drought, Yellow = Moderate, Green = Healthy)
+var vciVis = {
+  min: 0, 
+  max: 1, 
+  palette: ['red', 'yellow', 'lightgreen', 'darkgreen']
+};
+
+// 13. Add the final VCI layer to the map, clipped perfectly to your district boundary
+Map.addLayer(vci.clip(aoi), vciVis, 'VCI Drought Map 2023');
+
+
+
+
+
+// 14. Reclassify the continuous VCI map into 4 discrete integer classes
+// Extreme (< 0.2) = 1, Moderate (0.2 - 0.4) = 2, Mild (0.4 - 0.6) = 3, Normal (> 0.6) = 4
+var droughtClass = ee.Image(0)
+  .where(vci.lt(0.2), 1)
+  .where(vci.gte(0.2).and(vci.lt(0.4)), 2)
+  .where(vci.gte(0.4).and(vci.lt(0.6)), 3)
+  .where(vci.gte(0.6), 4)
+  .rename('drought_severity');
+
+// 15. Set up discrete color visualization for the 4 classes
+// Apply spatial filtering (focal mode) to reduce noise and improve classification consistency
+var smoothedDroughtClass = droughtClass.focalMode({
+  radius: 1, 
+  iterations: 1, 
+  units: 'pixels'
+});
+
+var classVis = {
+  min: 1,
+  max: 4,
+  palette: ['red', 'orange', 'yellow', 'green']
+};
+
+// Add the SMOOTHED classified map to our display
+Map.addLayer(smoothedDroughtClass.clip(aoi), classVis, 'Smoothed Drought Severity 2023');
+
+// 16. Calculate Area Statistics for each drought class in Square Kilometers
+// ee.Image.pixelArea() gives the size of each individual pixel in square meters
+var pixelAreaSqKm = ee.Image.pixelArea().divide(1000000); 
+
+// Combine the area image with our drought classes and use a grouped reducer
+var areaStats = pixelAreaSqKm.addBands(droughtClass).reduceRegion({
+  reducer: ee.Reducer.sum().group({
+    groupField: 1,
+    groupName: 'class',
+  }),
+  geometry: aoi,
+  scale: 250, // Matching the 250m resolution of MODIS
+  maxPixels: 1e13
+});
+
+// Print the final area breakdown to the Console tab on the right
+print('Area Statistics per Class (Sq Km):', areaStats);
+
+
+
+
+
+// Create the UI Panel for the Legend
+var legend = ui.Panel({
+  style: { position: 'bottom-left', padding: '8px 15px' }
+});
+
+// Create the Legend Title
+var legendTitle = ui.Label({
+  value: 'Drought Severity (VCI)',
+  style: { fontWeight: 'bold', fontSize: '16px', margin: '0 0 4px 0', padding: '0' }
+});
+legend.add(legendTitle);
+
+// Function to create a color box and label for each row
+var makeRow = function(color, name) {
+  var colorBox = ui.Label({
+    style: { backgroundColor: color, padding: '8px', margin: '0 0 4px 0' }
+  });
+  var description = ui.Label({
+    value: name,
+    style: { margin: '0 0 4px 6px' }
+  });
+  return ui.Panel({
+    widgets: [colorBox, description],
+    layout: ui.Panel.Layout.Flow('horizontal')
+  });
+};
+
+// Add the specific colors and labels to the legend
+legend.add(makeRow('red', 'Extreme Drought (< 0.2)'));
+legend.add(makeRow('orange', 'Moderate Drought (0.2 - 0.4)'));
+legend.add(makeRow('yellow', 'Mild Drought (0.4 - 0.6)'));
+legend.add(makeRow('green', 'Normal Vegetation (> 0.6)'));
+
+// Add the final legend to the map
+Map.add(legend);
+
+
+
+// ==========================================
+// Phase 8: 10-Year Timeline Analysis (Chart)
+// ==========================================
+
+// Create a time-series chart of Average NDVI over the 8-year baseline
+var timeSeriesChart = ui.Chart.image.series({
+  imageCollection: ndviCollection, // Using the collection we defined in Phase 2
+  region: aoi,
+  reducer: ee.Reducer.mean(),
+  scale: 250,
+  xProperty: 'system:time_start'
+})
+.setOptions({
+  title: 'Multi-Temporal NDVI Trend for Jaisalmer (2015-2023)',
+  vAxis: {title: 'Average NDVI (Scaled x 10,000)'},
+  hAxis: {title: 'Date'},
+  lineWidth: 1,
+  pointSize: 2,
+  colors: ['darkgreen'],
+  trendlines: { 0: {color: 'red', lineWidth: 2, opacity: 0.6} } // Adds a trendline
+});
+
+// Print the chart to the right-side Console
+print('10-Year Timeline Analysis:', timeSeriesChart);
+
+
+
+
+
+
+// ==========================================
+// Phase 9: Rainfall Validation (CHIRPS Data)
+// ==========================================
+
+// 1. Load the CHIRPS daily precipitation dataset
+var chirps = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY').select('precipitation');
+
+// 2. Calculate the average annual rainfall from 2015 to 2022 (The Baseline)
+var historicalRain = chirps.filterDate('2015-01-01', '2022-12-31')
+                           .sum()
+                           .divide(8); // Divide by 8 years to get the annual average
+
+// 3. Calculate the total rainfall for the target drought year (2023)
+var currentRain = chirps.filterDate('2023-01-01', '2023-12-31').sum();
+
+// 4. Calculate the Rainfall Anomaly (Current Rain minus Historical Average)
+// Negative values mean it rained LESS than normal.
+var rainAnomaly = currentRain.subtract(historicalRain).rename('Rain_Deficit');
+
+// 5. Visualize the Rainfall Anomaly on the map
+// Red/Orange = Less rain than normal (Drought indicator)
+// Blue = More rain than normal
+var anomalyVis = {
+  min: -150, // 150mm less rain than normal
+  max: 150,  // 150mm more rain than normal
+  palette: ['darkred', 'red', 'orange', 'white', 'lightblue', 'blue', 'darkblue']
+};
+
+// Add the rainfall deficit layer to the map (hidden by default so it doesn't clutter)
+Map.addLayer(rainAnomaly.clip(aoi), anomalyVis, 'Rainfall Anomaly 2023 (mm)', false);
+
+// 6. Calculate exactly how much less it rained in Jaisalmer on average
+var rainStats = rainAnomaly.reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: aoi,
+  scale: 5000, // CHIRPS resolution is roughly 5km
+  maxPixels: 1e10
+});
+
+print('Average Rainfall Deficit in Jaisalmer 2023 (mm):', rainStats);
+
+
+
+// ==========================================
+// Phase 10: 10-Year Dual-Axis Analysis
+// ==========================================
+
+// 1. Create a list of years to analyze
+var years = ee.List.sequence(2015, 2023);
+
+// 2. Write a function to calculate Rain and NDVI for each year
+var yearlyData = ee.FeatureCollection(years.map(function(y) {
+  // Define the start and end of each year
+  var start = ee.Date.fromYMD(y, 1, 1);
+  var end = start.advance(1, 'year');
+  
+  // Get total rainfall for the year
+  var rain = chirps.filterDate(start, end).sum()
+                   .reduceRegion(ee.Reducer.mean(), aoi, 5000)
+                   .get('precipitation');
+                   
+  // Get average NDVI for the year (scaled)
+  var ndvi = ndviCollection.filterDate(start, end).mean()
+                           .divide(10000) // Scale the NDVI
+                           .reduceRegion(ee.Reducer.mean(), aoi, 250)
+                           .get('NDVI');
+                           
+  // Return this data as a neat row
+  return ee.Feature(null, {
+    'Year': ee.String(ee.Number(y).format('%d')),
+    'Rainfall_mm': rain,
+    'Average_NDVI': ndvi
+  });
+}));
+
+// 3. Create a dual-axis Combo Chart
+var dualChart = ui.Chart.feature.byFeature(yearlyData, 'Year', ['Rainfall_mm', 'Average_NDVI'])
+  .setChartType('ComboChart')
+  .setOptions({
+    title: '10-Year Trend: Annual Precipitation vs. Vegetation Health (Jaisalmer)',
+    vAxes: {
+      0: {title: 'Total Rainfall (mm)', textStyle: {color: 'blue'}},
+      1: {title: 'Average NDVI', textStyle: {color: 'green'}}
+    },
+    hAxis: {title: 'Year'},
+    series: {
+      0: {type: 'bars', targetAxisIndex: 0, color: 'lightblue'}, // Rainfall as bars
+      1: {type: 'line', targetAxisIndex: 1, color: 'darkgreen', lineWidth: 3, pointSize: 5} // NDVI as a line
+    },
+    legend: {position: 'bottom'}
+  });
+
+// Print the chart to the Console
+print('Year-by-Year Analysis:', dualChart);
+
+
+
+
+
+
+
